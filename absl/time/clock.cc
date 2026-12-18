@@ -36,20 +36,6 @@
 #include <windows.h>
 #endif
 
-namespace absl {
-ABSL_NAMESPACE_BEGIN
-Time Now() {
-  // TODO(bww): Get a timespec instead so we don't have to divide.
-  int64_t n = absl::GetCurrentTimeNanos();
-  if (n >= 0) {
-    return time_internal::FromUnixDuration(
-        time_internal::MakeDuration(n / 1000000000, n % 1000000000 * 4));
-  }
-  return time_internal::FromUnixDuration(absl::Nanoseconds(n));
-}
-ABSL_NAMESPACE_END
-}  // namespace absl
-
 // Decide if we should use the fast GetCurrentTimeNanos() algorithm based on the
 // cyclecounter, otherwise just get the time directly from the OS on every call.
 // By default, the fast algorithm based on the cyclecount is disabled because in
@@ -67,19 +53,51 @@ ABSL_NAMESPACE_END
 #include "absl/time/internal/get_current_time_posix.inc"
 #endif
 
+namespace absl {
+ABSL_NAMESPACE_BEGIN
+static constexpr uint32_t kNanosPerSecond = 1000 * 1000 * 1000;
+ABSL_NAMESPACE_END
+}  // namespace absl
+
+#if !ABSL_USE_CYCLECLOCK_FOR_GET_CURRENT_TIME_NANOS
+namespace absl {
+ABSL_NAMESPACE_BEGIN
+int64_t GetCurrentTimeNanos() {
+#ifdef GET_CURRENT_TIME_NANOS_FROM_SYSTEM
+  return GET_CURRENT_TIME_NANOS_FROM_SYSTEM();
+#else
+  return time_internal::GetCurrentTimeNanosFromSystem();
+#endif
+}
+
+Time Now() {
+#if !defined(__APPLE__) && !defined(_WIN32) && \
+    !defined(GET_CURRENT_TIME_NANOS_FROM_SYSTEM)
+  struct timespec ts = time_internal::GetCurrentTimespecFromSystem();
+  if (ABSL_PREDICT_TRUE(static_cast<uint64_t>(ts.tv_nsec) < kNanosPerSecond)) {
+    return time_internal::FromUnixDuration(time_internal::MakeDuration(
+        static_cast<int64_t>(ts.tv_sec),
+        static_cast<uint32_t>(ts.tv_nsec) * uint32_t{4}));
+  }
+  return absl::TimeFromTimespec(ts);
+#else
+  int64_t n = absl::GetCurrentTimeNanos();
+  if (n >= 0) {
+    return time_internal::FromUnixDuration(time_internal::MakeDuration(
+        n / int64_t{kNanosPerSecond}, (n % int64_t{kNanosPerSecond}) * 4));
+  }
+  return time_internal::FromUnixDuration(absl::Nanoseconds(n));
+#endif
+}
+ABSL_NAMESPACE_END
+}  // namespace absl
+#else  // Use the cyclecounter-based implementation below.
+
 // Allows override by test.
 #ifndef GET_CURRENT_TIME_NANOS_FROM_SYSTEM
 #define GET_CURRENT_TIME_NANOS_FROM_SYSTEM() \
   ::absl::time_internal::GetCurrentTimeNanosFromSystem()
 #endif
-
-#if !ABSL_USE_CYCLECLOCK_FOR_GET_CURRENT_TIME_NANOS
-namespace absl {
-ABSL_NAMESPACE_BEGIN
-int64_t GetCurrentTimeNanos() { return GET_CURRENT_TIME_NANOS_FROM_SYSTEM(); }
-ABSL_NAMESPACE_END
-}  // namespace absl
-#else  // Use the cyclecounter-based implementation below.
 
 // Allows override by test.
 #ifndef GET_CURRENT_TIME_NANOS_CYCLECLOCK_NOW
@@ -156,8 +174,14 @@ enum { kScale = 30 };
 // The minimum interval between samples of the time base.
 // We pick enough time to amortize the cost of the sample,
 // to get a reasonably accurate cycle counter rate reading,
-// and not so much that calculations will overflow 64-bits.
-static const uint64_t kMinNSBetweenSamples = 2000 << 20;
+// not so much that calculations will overflow 64-bits,
+// and at most 1 second so any fast-path delta_ns < 10^9: since
+//   min_cycles_per_sample = (kMinNSBetweenSamples << kScale) /
+//   nsscaled_per_cycle
+// any delta_cycles < min_cycles_per_sample satisfies
+//   (delta_cycles * nsscaled_per_cycle) >> kScale < kNanosPerSecond,
+// allowing Now() to add delta_ns to base_nsec with at most a single carry.
+static constexpr uint64_t kMinNSBetweenSamples = kNanosPerSecond;
 
 // We require that kMinNSBetweenSamples shifted by kScale
 // have at least a bit left over for 64-bit calculations.
@@ -165,15 +189,40 @@ static_assert(((kMinNSBetweenSamples << (kScale + 1)) >> (kScale + 1)) ==
                   kMinNSBetweenSamples,
               "cannot represent kMaxBetweenSamplesNSScaled");
 
+// base_sec_nsec packs (base_sec << kNsecBits) | base_nsec into one uint64_t so
+// Now() performs the same number of atomic loads as GetCurrentTimeNanos().
+// The fast path is only enabled when base_ns <= kMaxFastPathBaseNs, ensuring
+// base_ns + delta_ns is a non-negative int64_t (through year 2262) and
+// base_sec fits in the upper (64 - kNsecBits) bits.
+static constexpr int kNsecBits = 30;
+static constexpr uint64_t kNsecMask = (uint64_t{1} << kNsecBits) - 1;
+static constexpr uint64_t kMaxFastPathBaseNs =
+    static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()) -
+    kMinNSBetweenSamples;
+
+static_assert(kNanosPerSecond < (uint64_t{1} << kNsecBits),
+              "base_nsec must fit in kNsecBits");
+static_assert((kMaxFastPathBaseNs / kNanosPerSecond) <
+                  (uint64_t{1} << (64 - kNsecBits)),
+              "base_sec must fit in upper bits of base_sec_nsec");
+static_assert(uint64_t{kNanosPerSecond} + kMinNSBetweenSamples <=
+                  (std::numeric_limits<uint32_t>::max)(),
+              "base_nsec + delta_ns must not overflow uint32_t");
+static_assert(kMinNSBetweenSamples <= kNanosPerSecond,
+              "delta_ns must be < 1s for single-carry normalization in Now()");
+
 // data from a sample of the kernel's time value
 struct TimeSampleAtomic {
-  std::atomic<uint64_t> raw_ns{0};              // raw kernel time
+  // Keep all fast-path fields before raw_ns so seq and every fast-path field
+  // share a single 64-byte cache line.
   std::atomic<uint64_t> base_ns{0};             // our estimate of time
+  std::atomic<uint64_t> base_sec_nsec{0};       // packed (sec << 30) | nsec
   std::atomic<uint64_t> base_cycles{0};         // cycle counter reading
   std::atomic<uint64_t> nsscaled_per_cycle{0};  // cycle period
   // cycles before we'll sample again (a scaled reciprocal of the period,
   // to avoid a division on the fast path).
   std::atomic<uint64_t> min_cycles_per_sample{0};
+  std::atomic<uint64_t> raw_ns{0};  // raw kernel time (slow path)
 };
 // Same again, but with non-atomic types
 struct TimeSample {
@@ -211,6 +260,8 @@ struct ABSL_CACHELINE_ALIGNED TimeState {
   absl::base_internal::SpinLock lock{base_internal::SCHEDULE_KERNEL_ONLY};
 };
 ABSL_CONST_INIT static TimeState time_state;
+static_assert(sizeof(time_state.seq) + sizeof(time_state.last_sample) <= 64,
+              "seq and last_sample must fit in a single 64-byte cache line");
 
 // Return the time in ns as told by the kernel interface.  Place in *cycleclock
 // the value of the cycleclock at about the time of the syscall.
@@ -292,11 +343,11 @@ static void ReadTimeSampleAtomic(const struct TimeSampleAtomic* atomic,
 // operation, we construct a piecewise linear approximation to the kernel time
 // source, using the cycle counter value.  The start of each line segment is at
 // the same point as the end of the last, but may have a different slope (that
-// is, a different idea of the cycle counter frequency).  Every couple of
-// seconds, the kernel time source is sampled and compared with the current
-// approximation.  A new slope is chosen that, if followed for another couple
-// of seconds, will correct the error at the current position.  The information
-// for a sample is in the "last_sample" struct.  The linear approximation is
+// is, a different idea of the cycle counter frequency).  Every second, the
+// kernel time source is sampled and compared with the current approximation.
+// A new slope is chosen that, if followed for another second, will correct
+// the error at the current position.  The information for a sample is in the
+// "last_sample" struct.  The linear approximation is
 //   estimated_time = last_sample.base_ns +
 //     last_sample.ns_per_cycle * (counter_reading - last_sample.base_cycles)
 // (ns_per_cycle is actually stored in different units and scaled, to avoid
@@ -309,22 +360,21 @@ static void ReadTimeSampleAtomic(const struct TimeSampleAtomic* atomic,
 // relies on:
 // - the cycle counter and kernel time rates not changing a lot in a few
 //   seconds.
-// - the client calling into the code often compared to a couple of seconds, so
+// - the client calling into the code often compared to a second, so
 //   the time to the next correction can be estimated.
 // Any time ns_per_cycle is not known, a major error is detected, or the
 // assumption about frequent calls is violated, the implementation returns the
 // kernel time.  It records sufficient data that a linear approximation can
 // resume a little later.
 
-int64_t GetCurrentTimeNanos() {
+// Reads the seqlock-protected sample and computes elapsed nanoseconds on the
+// fast path. On success, writes the loaded value of `base_field` to *base_out
+// and the elapsed nanoseconds (< kMinNSBetweenSamples) to *delta_ns_out.
+ABSL_ATTRIBUTE_ALWAYS_INLINE static inline bool TryReadFastPath(
+    const std::atomic<uint64_t>& base_field, uint64_t* base_out,
+    uint64_t* delta_ns_out) {
   // read the data from the "last_sample" struct (but don't need raw_ns yet)
   // The reads of "seq" and test of the values emulate a reader lock.
-  uint64_t base_ns;
-  uint64_t base_cycles;
-  uint64_t nsscaled_per_cycle;
-  uint64_t min_cycles_per_sample;
-  uint64_t seq_read0;
-  uint64_t seq_read1;
 
   // If we have enough information to interpolate, the value returned will be
   // derived from this cycleclock-derived time estimate.  On some platforms
@@ -338,7 +388,7 @@ int64_t GetCurrentTimeNanos() {
   // Acquire pairs with the barrier in SeqRelease - if this load sees that
   // store, the shared-data reads necessarily see that SeqRelease's updates
   // to the same shared data.
-  seq_read0 = time_state.seq.load(std::memory_order_acquire);
+  uint64_t seq_read0 = time_state.seq.load(std::memory_order_acquire);
 
   // The algorithm does not require that the following four loads be ordered
   // with respect to one another; it requires only that they precede the load of
@@ -347,19 +397,20 @@ int64_t GetCurrentTimeNanos() {
   // time_state.seq load, because the former is likely faster on most CPUs of
   // interest. Architectures that may see a regression because of this approach
   // include PowerPC and MIPS.
-  base_ns = time_state.last_sample.base_ns.load(std::memory_order_acquire);
-  base_cycles =
+  uint64_t base = base_field.load(std::memory_order_acquire);
+  uint64_t base_cycles =
       time_state.last_sample.base_cycles.load(std::memory_order_acquire);
-  nsscaled_per_cycle =
+  uint64_t nsscaled_per_cycle =
       time_state.last_sample.nsscaled_per_cycle.load(std::memory_order_acquire);
-  min_cycles_per_sample = time_state.last_sample.min_cycles_per_sample.load(
-      std::memory_order_acquire);
+  uint64_t min_cycles_per_sample =
+      time_state.last_sample.min_cycles_per_sample.load(
+          std::memory_order_acquire);
 
   // The shared-data reads are effectively acquire ordered, and the
   // shared-data writes are effectively release ordered. Therefore if our
   // shared-data reads see any of a particular update's shared-data writes,
   // seq_read1 is guaranteed to see that update's SeqAcquire.
-  seq_read1 = time_state.seq.load(std::memory_order_relaxed);
+  uint64_t seq_read1 = time_state.seq.load(std::memory_order_relaxed);
 
   // Fast path.  Return if min_cycles_per_sample has not yet elapsed since the
   // last sample, and we read a consistent sample.  The fast path activates
@@ -367,7 +418,7 @@ int64_t GetCurrentTimeNanos() {
   // estimate for the cycle time.  The predicate will fail if now_cycles <
   // base_cycles, or if some other thread is in the slow path.
   //
-  // Since we now read now_cycles before base_ns, it is possible for now_cycles
+  // Since we now read now_cycles before base, it is possible for now_cycles
   // to be less than base_cycles (if we were interrupted between those loads and
   // last_sample was updated). This is harmless, because delta_cycles will wrap
   // and report a time much much bigger than min_cycles_per_sample. In that case
@@ -375,10 +426,47 @@ int64_t GetCurrentTimeNanos() {
   uint64_t delta_cycles;
   if (seq_read0 == seq_read1 && (seq_read0 & 1) == 0 &&
       (delta_cycles = now_cycles - base_cycles) < min_cycles_per_sample) {
-    return static_cast<int64_t>(
-        base_ns + ((delta_cycles * nsscaled_per_cycle) >> kScale));
+    *base_out = base;
+    *delta_ns_out = (delta_cycles * nsscaled_per_cycle) >> kScale;
+    return true;
+  }
+  return false;
+}
+
+int64_t GetCurrentTimeNanos() {
+  uint64_t base_ns;
+  uint64_t delta_ns;
+  if (TryReadFastPath(time_state.last_sample.base_ns, &base_ns, &delta_ns)) {
+    return static_cast<int64_t>(base_ns + delta_ns);
   }
   return GetCurrentTimeNanosSlowPath();
+}
+
+ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE static Time NowSlowPath() {
+  int64_t n = GetCurrentTimeNanosSlowPath();
+  if (n >= 0) {
+    return time_internal::FromUnixDuration(time_internal::MakeDuration(
+        n / int64_t{kNanosPerSecond}, (n % int64_t{kNanosPerSecond}) * 4));
+  }
+  return time_internal::FromUnixDuration(absl::Nanoseconds(n));
+}
+
+Time Now() {
+  uint64_t base_sec_nsec;
+  uint64_t delta_ns;
+  if (TryReadFastPath(time_state.last_sample.base_sec_nsec, &base_sec_nsec,
+                      &delta_ns)) {
+    int64_t sec = static_cast<int64_t>(base_sec_nsec >> kNsecBits);
+    uint32_t nsec = static_cast<uint32_t>(base_sec_nsec & kNsecMask) +
+                    static_cast<uint32_t>(delta_ns);
+    if (nsec >= kNanosPerSecond) {
+      nsec -= kNanosPerSecond;
+      ++sec;
+    }
+    return time_internal::FromUnixDuration(
+        time_internal::MakeDuration(sec, nsec * uint32_t{4}));
+  }
+  return NowSlowPath();
 }
 
 // Return (a << kScale)/b.
@@ -475,6 +563,7 @@ static uint64_t UpdateLastSample(uint64_t now_cycles, uint64_t now_ns,
     time_state.last_sample.raw_ns.store(now_ns, std::memory_order_relaxed);
     time_state.last_sample.base_ns.store(estimated_base_ns,
                                          std::memory_order_relaxed);
+    time_state.last_sample.base_sec_nsec.store(0, std::memory_order_relaxed);
     time_state.last_sample.base_cycles.store(now_cycles,
                                              std::memory_order_relaxed);
     time_state.last_sample.nsscaled_per_cycle.store(0,
@@ -524,7 +613,8 @@ static uint64_t UpdateLastSample(uint64_t now_cycles, uint64_t now_ns,
     uint64_t new_nsscaled_per_cycle =
         SafeDivideAndScale(ns, assumed_next_sample_delta_cycles);
     if (new_nsscaled_per_cycle != 0 && diff_ns < 100 * 1000 * 1000 &&
-        -diff_ns < 100 * 1000 * 1000) {
+        -diff_ns < 100 * 1000 * 1000 &&
+        estimated_base_ns <= kMaxFastPathBaseNs) {
       // record the cycle time measurement
       time_state.last_sample.nsscaled_per_cycle.store(
           new_nsscaled_per_cycle, std::memory_order_relaxed);
@@ -532,12 +622,17 @@ static uint64_t UpdateLastSample(uint64_t now_cycles, uint64_t now_ns,
           SafeDivideAndScale(kMinNSBetweenSamples, new_nsscaled_per_cycle);
       time_state.last_sample.min_cycles_per_sample.store(
           new_min_cycles_per_sample, std::memory_order_relaxed);
+      time_state.last_sample.base_sec_nsec.store(
+          ((estimated_base_ns / kNanosPerSecond) << kNsecBits) |
+              (estimated_base_ns % kNanosPerSecond),
+          std::memory_order_relaxed);
       time_state.stats_calibrations++;
     } else {  // something went wrong; forget the slope
       time_state.last_sample.nsscaled_per_cycle.store(
           0, std::memory_order_relaxed);
       time_state.last_sample.min_cycles_per_sample.store(
           0, std::memory_order_relaxed);
+      time_state.last_sample.base_sec_nsec.store(0, std::memory_order_relaxed);
       estimated_base_ns = now_ns;
       time_state.stats_reinitializations++;
     }
